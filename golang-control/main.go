@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -31,7 +32,7 @@ type ExampleOutput struct {
 }
 
 type job struct {
-	buf []byte
+	batch [][]byte
 }
 
 var (
@@ -167,63 +168,93 @@ func main() {
 func handleConn(conn net.Conn) {
 	defer conn.Close()
 
+	// Optional: increase rcvbuf on accepted UDS conn
+	setRcvbuf(conn, 8<<20)
+
 	reader := bufio.NewReaderSize(conn, 1<<20)
 
-	var accum *[]byte
+	const (
+		batchN       = 2048
+		batchMs      = 2 * time.Millisecond
+		metricsEvery = 32_768
+	)
+
+	batch := make([][]byte, 0, batchN)
+	var lastPut = time.Now()
+
+	var localBytes uint64
+	var localRecs uint64
+	var metricsSince uint64
+
+	flushBatch := func(now time.Time) {
+		if len(batch) == 0 {
+			return
+		}
+		j := &job{batch: batch}
+		// allocate a fresh slice header for the next batch (reuse backing for speed)
+		batch = make([][]byte, 0, batchN)
+		jobCh <- j
+		lastPut = now
+	}
+
+	flushMetrics := func() {
+		if localBytes != 0 {
+			atomic.AddUint64(&bytesReadTotal, localBytes)
+			localBytes = 0
+		}
+		if localRecs != 0 {
+			atomic.AddUint64(&recordsReadTotal, localRecs)
+			localRecs = 0
+		}
+		metricsSince = 0
+	}
 
 	for {
 		line, err := reader.ReadSlice('\n')
 		if len(line) > 0 {
-			if err == bufio.ErrBufferFull {
-				if accum == nil {
-					acc := *bytePool.Get().(*[]byte)
-					acc = acc[:0]
-					accum = &acc
-				}
-				*accum = append(*accum, line...)
-			} else {
-				var src []byte
-				if accum != nil {
-					*accum = append(*accum, line...)
-					src = *accum
-				} else {
-					src = line
-				}
+			n := len(line)
+			if line[n-1] == '\n' {
+				n--
+			}
+			if n > 0 && line[n-1] == '\r' {
+				n--
+			}
+			if n > 0 {
+				b := make([]byte, n)
+				copy(b, line[:n])
+				batch = append(batch, b)
 
-				j := takeJob(len(src))
-				j.buf = append(j.buf[:0], bytes.TrimSpace(src)...)
-				if len(j.buf) != 0 {
-					atomic.AddUint64(&bytesReadTotal, uint64(len(src)))
-					atomic.AddUint64(&recordsReadTotal, 1)
+				localBytes += uint64(n)
+				localRecs++
+				metricsSince++
 
-					jobCh <- j
-				} else {
-					giveJob(j)
+				now := time.Now()
+				if len(batch) >= batchN || now.Sub(lastPut) >= batchMs {
+					flushBatch(now)
 				}
-
-				if accum != nil {
-					putBytes(accum)
-					accum = nil
+				if metricsSince >= metricsEvery {
+					flushMetrics()
 				}
 			}
 		}
 
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				if accum != nil {
-					putBytes(accum)
-				}
+				flushBatch(time.Now())
+				flushMetrics()
 				return
 			}
 			if errors.Is(err, bufio.ErrBufferFull) {
-				continue // handled via accumulation
-			}
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
 			}
-			if accum != nil {
-				putBytes(accum)
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				if time.Since(lastPut) >= batchMs {
+					flushBatch(time.Now())
+				}
+				continue
 			}
+			flushBatch(time.Now())
+			flushMetrics()
 			return
 		}
 	}
@@ -244,18 +275,19 @@ func startWorkers(n int) {
 			var localSinkBytesUC uint64
 			var localSinkObjects uint64
 
-			const flushEvery = 16_384 // records
+			const flushEvery = 16_384
 			const flushInterval = 25 * time.Millisecond
-			var recordsSinceFlush uint64
+			var since uint64
 			lastFlush := time.Now()
 
 			var m map[string]any
+
 			for j := range jobCh {
-				if len(j.buf) != 0 {
-					localGuestBytes += uint64(len(j.buf))
+				for _, rec := range j.batch {
+					localGuestBytes += uint64(len(rec))
 
 					m = nil
-					if err := json.Unmarshal(j.buf, &m); err == nil && m != nil {
+					if err := json.Unmarshal(rec, &m); err == nil && m != nil {
 						var out ExampleOutput
 						if s, ok := getStringAtPath(m, "msg"); ok {
 							out.Msg = s
@@ -277,19 +309,16 @@ func startWorkers(n int) {
 						}
 
 						before := cb.written
-						_ = enc.Encode(out)
-						after := cb.written
-						if delta := after - before; delta > 0 {
-							localSinkBytes += uint64(delta)
-							localSinkBytesUC += uint64(delta)
-							localSinkObjects += 1
+						_ = enc.Encode(out) // writes newline-terminated JSON
+						if delta := cb.written - before; delta > 0 {
+							localSinkBytes += delta
+							localSinkBytesUC += delta
+							localSinkObjects++
 						}
 					}
 
-					recordsSinceFlush++
-
-					// Periodically flush locals -> atomics (cheap and amortized)
-					if recordsSinceFlush >= flushEvery || time.Since(lastFlush) >= flushInterval {
+					since++
+					if since >= flushEvery || time.Since(lastFlush) >= flushInterval {
 						if localGuestBytes != 0 {
 							atomic.AddUint64(&guestBytesTotalU64, localGuestBytes)
 							localGuestBytes = 0
@@ -306,35 +335,26 @@ func startWorkers(n int) {
 							atomic.AddUint64(&sinkObjectsTotalU64, localSinkObjects)
 							localSinkObjects = 0
 						}
-						recordsSinceFlush = 0
+						since = 0
 						lastFlush = time.Now()
 					}
 				}
-
-				giveJob(j)
 			}
 		}(i)
 	}
 }
 
-func takeJob(need int) *job {
-	p := bytePool.Get().(*[]byte)
-	b := *p
-	if cap(b) < need {
-		b = make([]byte, 0, nextPow2(need))
+func setRcvbuf(conn net.Conn, bytes int) {
+	type syscallConn interface {
+		SyscallConn() (syscall.RawConn, error)
 	}
-	*p = b[:0]
-	return &job{buf: *p}
-}
-
-func giveJob(j *job) {
-	b := j.buf[:0]
-	bytePool.Put(&b)
-}
-
-func putBytes(p *[]byte) {
-	b := (*p)[:0]
-	bytePool.Put(&b)
+	if sc, ok := conn.(syscallConn); ok {
+		if rc, err := sc.SyscallConn(); err == nil {
+			_ = rc.Control(func(fd uintptr) {
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, bytes)
+			})
+		}
+	}
 }
 
 func getStringAtPath(m map[string]any, path string) (string, bool) {
@@ -457,20 +477,4 @@ func reportThroughput() {
 		log.Printf("workers=%d ingest_mb_per_s=%.3f records_per_s=%d total_mb=%.3f uptime=%s",
 			runtime.GOMAXPROCS(0), mbPerSec, deltaR, totalMB, uptime)
 	}
-}
-
-func nextPow2(n int) int {
-	if n <= 0 {
-		return 1
-	}
-	n--
-	n |= n >> 1
-	n |= n >> 2
-	n |= n >> 4
-	n |= n >> 8
-	n |= n >> 16
-	if strconv.IntSize == 64 {
-		n |= n >> 32
-	}
-	return n + 1
 }
